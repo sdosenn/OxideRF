@@ -639,7 +639,7 @@ impl Gpu {
                 .arg(c.black)
                 .arg(c.range)
                 .build()?;
-            println!("EXPORT_OPENCL {}", d.name().unwrap_or_default());
+            println!("EXPORT_OPENCL {}", crate::device_name(d));
             Ok(Self {
                 _pq: pq,
                 input,

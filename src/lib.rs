@@ -53,7 +53,7 @@ impl Engine {
             .dims(1)
             .build()
             .map_err(|e| e.to_string())?;
-        eprintln!("OpenCL GPU: {} (FP32 FFT)", d.name().unwrap_or_default());
+        eprintln!("OpenCL GPU: {} (FP32 FFT)", device_name(d));
         Ok(Self {
             pq,
             plans: HashMap::new(),
@@ -226,11 +226,55 @@ pub unsafe extern "C" fn vhs_free_error(p: *mut c_char) {
     }
 }
 
+const CL_DEVICE_BOARD_NAME_AMD: u32 = 0x4038;
+
+fn format_device_name(name: &str, board_name: Option<&str>) -> String {
+    let name = name.trim();
+    let Some(board) = board_name.map(|s| s.split('\0').next().unwrap_or_default().trim()) else {
+        return name.to_string();
+    };
+    if board.is_empty() || board == name {
+        return name.to_string();
+    }
+    if name.is_empty() {
+        return board.to_string();
+    }
+    if board.contains(name) {
+        board.to_string()
+    } else {
+        format!("{board} ({name})")
+    }
+}
+
+fn amd_board_name(device: &Device) -> Option<String> {
+    let has_ext = device
+        .info(ocl::enums::DeviceInfo::Extensions)
+        .ok()
+        .is_some_and(|exts| {
+            exts.to_string()
+                .split_whitespace()
+                .any(|ext| ext == "cl_amd_device_attribute_query")
+        });
+    if !has_ext {
+        return None;
+    }
+    let bytes = device.info_raw(CL_DEVICE_BOARD_NAME_AMD).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+pub(crate) fn device_name(device: &Device) -> String {
+    let name = device.name().unwrap_or_default();
+    format_device_name(&name, amd_board_name(device).as_deref())
+}
+
 pub fn devices() -> Vec<String> {
     let mut result = Vec::new();
     for p in platforms() {
         if let Ok(ds) = Device::list(p, Some(flags::DEVICE_TYPE_GPU)) {
-            result.extend(ds.into_iter().filter_map(|d| d.name().ok()));
+            result.extend(ds.into_iter().filter_map(|d| {
+                let name = d.name().ok()?;
+                Some(format_device_name(&name, amd_board_name(&d).as_deref()))
+            }));
         }
     }
     result
@@ -255,4 +299,49 @@ pub extern "C" fn __wrap_atan2f(y: f32, x: f32) -> f32 {
 #[no_mangle]
 pub extern "C" fn __wrap_acosf(x: f32) -> f32 {
     (x as f64).acos() as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_device_name;
+
+    #[test]
+    fn formats_amd_board_name_with_target() {
+        assert_eq!(
+            format_device_name("gfx1150", Some("AMD Radeon(TM) 890M Graphics\0")),
+            "AMD Radeon(TM) 890M Graphics (gfx1150)"
+        );
+        assert_eq!(
+            format_device_name("gfx1100", Some("AMD Radeon RX 7900 XTX")),
+            "AMD Radeon RX 7900 XTX (gfx1100)"
+        );
+    }
+
+    #[test]
+    fn keeps_plain_device_name_when_board_name_is_unhelpful() {
+        assert_eq!(format_device_name("gfx1150", None), "gfx1150");
+        assert_eq!(format_device_name("gfx1150", Some("")), "gfx1150");
+        assert_eq!(format_device_name("gfx1150", Some("\0")), "gfx1150");
+        assert_eq!(format_device_name("gfx1150", Some("gfx1150")), "gfx1150");
+        assert_eq!(
+            format_device_name("gfx1150", Some("AMD Radeon (gfx1150)")),
+            "AMD Radeon (gfx1150)"
+        );
+        assert_eq!(
+            format_device_name("NVIDIA GeForce RTX 4090", None),
+            "NVIDIA GeForce RTX 4090"
+        );
+    }
+
+    #[test]
+    fn trims_trailing_nul_padding_and_handles_empty_name() {
+        assert_eq!(
+            format_device_name("gfx1150", Some("AMD Radeon 890M\0garbage")),
+            "AMD Radeon 890M (gfx1150)"
+        );
+        assert_eq!(
+            format_device_name("", Some("AMD Radeon 890M\0")),
+            "AMD Radeon 890M"
+        );
+    }
 }
