@@ -33,6 +33,10 @@ struct App {
     frequency: f64,
     frames: u32,
     start: u32,
+    /// Optional duration limit (e.g. "60min", "1h 30m", "1:00:00") for capture/recording.
+    timeout: String,
+    active_timeout: Option<Duration>,
+    timed_out: bool,
     sample_format: String,
     gpu: bool,
     devices: Vec<String>,
@@ -126,6 +130,9 @@ impl Default for App {
             frequency: 315.0 / 11.0,
             frames: 0,
             start: 0,
+            timeout: String::new(),
+            active_timeout: None,
+            timed_out: false,
             sample_format: "auto".into(),
             gpu: true,
             devices: hardware(vhs_opencl::devices),
@@ -191,6 +198,87 @@ impl Default for App {
         }
     }
 }
+/// Parses a capture/recording timeout such as "60min", "1h 30m", "90s",
+/// "1:30:00", "45:00", or a bare number of minutes ("60").
+/// Empty input and zero durations return `Ok(None)` (no timeout).
+fn parse_timeout(raw: &str) -> Result<Option<Duration>, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if text.contains(':') {
+        let parts: Vec<&str> = text.split(':').collect();
+        if !(parts.len() == 2 || parts.len() == 3) {
+            return Err("Use MM:SS or HH:MM:SS, or units like 60min".into());
+        }
+        let nums: Result<Vec<u64>, _> = parts.iter().map(|p| p.trim().parse::<u64>()).collect();
+        let nums = nums.map_err(|_| "Use MM:SS or HH:MM:SS, or units like 60min".to_string())?;
+        let secs = if nums.len() == 2 {
+            nums[0].checked_mul(60).and_then(|m| m.checked_add(nums[1]))
+        } else {
+            nums[0]
+                .checked_mul(3600)
+                .and_then(|h| nums[1].checked_mul(60).and_then(|m| h.checked_add(m)))
+                .and_then(|hm| hm.checked_add(nums[2]))
+        }
+        .ok_or_else(|| "Timeout is too large".to_string())?;
+        return Ok((secs > 0).then(|| Duration::from_secs(secs)));
+    }
+
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut total_secs = 0.0f64;
+    let mut saw_part = false;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let num_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            i += 1;
+        }
+        if i == num_start {
+            return Err("Use e.g. 60min, 1h 30m, 90s, or 1:00:00".into());
+        }
+        let value: f64 = text[num_start..i]
+            .parse()
+            .map_err(|_| "Invalid timeout number".to_string())?;
+        if !value.is_finite() || value < 0.0 {
+            return Err("Timeout must be a positive duration".into());
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = text[unit_start..i].to_ascii_lowercase();
+        let multiplier = match unit.as_str() {
+            "" => 60.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+            _ => return Err(format!("Unknown unit \"{unit}\". Use h, min/m, or s.")),
+        };
+        total_secs += value * multiplier;
+        saw_part = true;
+    }
+    if !saw_part || !total_secs.is_finite() {
+        return Err("Use e.g. 60min, 1h 30m, 90s, or 1:00:00".into());
+    }
+    if total_secs <= 0.0 {
+        return Ok(None);
+    }
+    if total_secs > u32::MAX as f64 {
+        return Err("Timeout is too large".into());
+    }
+    Ok(Some(Duration::from_secs_f64(total_secs)))
+}
+
 impl App {
     fn choose_input(&mut self, path: PathBuf) {
         self.live = false;
@@ -269,6 +357,7 @@ impl App {
         if self.gpu && self.devices.is_empty() {
             return Err("No OpenCL GPU available. Check the driver or select CPU.".into());
         }
+        let active_timeout = parse_timeout(&self.timeout)?;
         let input = input.clone();
         self.clear_preview();
         let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
@@ -376,6 +465,7 @@ impl App {
         cmd.arg("--preview-port")
             .arg(receiver.port().map_err(|e| e.to_string())?.to_string());
         self.spawn_job(cmd, false)?;
+        self.active_timeout = active_timeout;
         self.preview_socket = Some(receiver);
         self.job = Job::Decode;
         self.pending_export = (self.export_after_decode && !self.preview_only && !self.direct_mkv)
@@ -499,6 +589,8 @@ impl App {
         self.progress = None;
         self.started = Some(Instant::now());
         self.stopping = false;
+        self.active_timeout = None;
+        self.timed_out = false;
         Ok(())
     }
     fn clear_preview(&mut self) {
@@ -601,7 +693,15 @@ impl App {
                 let _ = stdin.write_all(b"stop\n").and_then(|()| stdin.flush());
             }
             self.stopping = true;
-            self.status = if self.job == Job::Server {
+            self.status = if self.timed_out {
+                if self.preview_only && self.job == Job::Decode {
+                    "Timeout reached · stopping live preview…"
+                } else if self.direct_mkv {
+                    "Timeout reached · finalizing MKV and adding recorded audio…"
+                } else {
+                    "Timeout reached · stopping and saving metadata…"
+                }
+            } else if self.job == Job::Server {
                 "Stopping RF server…"
             } else if self.preview_only && self.job == Job::Decode {
                 "Stopping live preview…"
@@ -643,6 +743,7 @@ impl App {
             "live_buffer_mib": self.live_buffer_mib,
             "frames": self.frames,
             "start": self.start,
+            "timeout": self.timeout,
             "sample_format": self.sample_format,
             "gpu": self.gpu,
             "gpu_device": self.devices.get(self.device),
@@ -699,6 +800,11 @@ impl App {
             self.live_buffer_mib = buffer;
         }
         read.count("start", &mut self.start);
+        let mut timeout = self.timeout.clone();
+        read.string("timeout", &mut timeout);
+        if parse_timeout(&timeout).is_ok() {
+            self.timeout = timeout;
+        }
         read.choice(
             "sample_format",
             &["auto", "u8", "u16", "s16", "s8", "f32"],
@@ -996,7 +1102,13 @@ impl eframe::App for App {
                         if self.job == Job::Server {
                             "RF server stopped".into()
                         } else if self.preview_only && self.job == Job::Decode {
-                            "Preview stopped · nothing recorded".into()
+                            if self.timed_out {
+                                "Preview stopped at timeout · nothing recorded".into()
+                            } else {
+                                "Preview stopped · nothing recorded".into()
+                            }
+                        } else if self.timed_out {
+                            "Stopped at timeout · output finalized".into()
                         } else {
                             "Stopped; output is partial".into()
                         }
@@ -1034,6 +1146,8 @@ impl eframe::App for App {
         if let Some(success) = finished {
             self.child = None;
             self.child_stdin = None;
+            self.active_timeout = None;
+            self.timed_out = false;
             self.refresh_preview(ctx);
             if self.job == Job::Decode && success {
                 if let Some(base) = self.pending_export.take() {
@@ -1046,6 +1160,14 @@ impl eframe::App for App {
             }
         }
         let running = self.child.is_some();
+        if running && self.job == Job::Decode && !self.stopping {
+            if let (Some(limit), Some(started)) = (self.active_timeout, self.started) {
+                if started.elapsed() >= limit {
+                    self.timed_out = true;
+                    self.stop();
+                }
+            }
+        }
         if running && self.preview_checked.elapsed() >= Duration::from_millis(16) {
             self.refresh_preview(ctx);
             self.preview_checked = Instant::now();
@@ -1720,6 +1842,18 @@ impl App {
                 },
             );
         });
+        theme::row(ui, "Timeout", |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.timeout)
+                    .hint_text("e.g. 60min, 1h 30m, 1:00:00")
+                    .desired_width(ui.available_width() - 2.0),
+            );
+        });
+        if let Err(err) = parse_timeout(&self.timeout) {
+            ui.colored_label(theme::WARNING, err);
+        } else if self.timeout.trim().is_empty() {
+            theme::hint(ui, "Empty = until stopped. Bare numbers are minutes.");
+        }
         if !self.live && !self.network {
             theme::row(ui, "Start frame", |ui| {
                 ui.add(egui::DragValue::new(&mut self.start))
@@ -2464,6 +2598,22 @@ impl App {
             }),
             theme::TEXT,
         );
+        if let (Some(limit), Some(started)) = (
+            self.active_timeout
+                .filter(|_| running && self.job == Job::Decode),
+            self.started,
+        ) {
+            let rem = limit.saturating_sub(started.elapsed()).as_secs();
+            tile(
+                "Remaining",
+                &format!("{}:{:02}:{:02}", rem / 3600, rem / 60 % 60, rem % 60),
+                if rem <= 60 {
+                    theme::WARNING
+                } else {
+                    theme::TEXT
+                },
+            );
+        }
         if let Some((fps, headroom)) = self.metrics {
             tile(
                 "Decode",
@@ -2800,6 +2950,7 @@ mod tests {
         app.export_profile = "viewing".into();
         app.audio_offset_ms = -120.0;
         app.frames = 250;
+        app.timeout = "60min".into();
         let saved = app.settings_json();
         let mut restored = App::default();
         restored.apply_settings(saved.as_object().unwrap());
@@ -2810,6 +2961,7 @@ mod tests {
         invalid.insert("mkv_profile".into(), serde_json::json!("bogus"));
         invalid.insert("dropout_threshold".into(), serde_json::json!(9));
         invalid.insert("frames".into(), serde_json::json!(-1));
+        invalid.insert("timeout".into(), serde_json::json!("bogus"));
         invalid.insert("gpu".into(), serde_json::json!("yes"));
         let mut checked = App::default();
         checked.apply_settings(&invalid);
@@ -2817,7 +2969,53 @@ mod tests {
         assert_eq!(checked.export_profile, "archive");
         assert_eq!(checked.dropout_threshold, None);
         assert_eq!(checked.frames, 0);
+        assert_eq!(checked.timeout, "");
         assert!(checked.gpu);
         assert!(checked.network && !checked.live && !checked.server);
+    }
+
+    #[test]
+    fn parse_timeout_accepts_common_formats_and_rejects_invalid() {
+        assert_eq!(parse_timeout("").unwrap(), None);
+        assert_eq!(parse_timeout("   ").unwrap(), None);
+        assert_eq!(parse_timeout("0").unwrap(), None);
+        assert_eq!(parse_timeout("0min").unwrap(), None);
+        assert_eq!(parse_timeout("00:00").unwrap(), None);
+
+        assert_eq!(
+            parse_timeout("60min").unwrap(),
+            Some(Duration::from_secs(3600))
+        );
+        assert_eq!(
+            parse_timeout("60 MIN").unwrap(),
+            Some(Duration::from_secs(3600))
+        );
+        assert_eq!(parse_timeout("60").unwrap(), Some(Duration::from_secs(3600)));
+        assert_eq!(
+            parse_timeout("1h 30m").unwrap(),
+            Some(Duration::from_secs(5400))
+        );
+        assert_eq!(
+            parse_timeout("1.5h").unwrap(),
+            Some(Duration::from_secs(5400))
+        );
+        assert_eq!(
+            parse_timeout("2h15m30s").unwrap(),
+            Some(Duration::from_secs(8130))
+        );
+        assert_eq!(parse_timeout("90s").unwrap(), Some(Duration::from_secs(90)));
+        assert_eq!(
+            parse_timeout("45:00").unwrap(),
+            Some(Duration::from_secs(2700))
+        );
+        assert_eq!(
+            parse_timeout("01:02:03").unwrap(),
+            Some(Duration::from_secs(3723))
+        );
+
+        assert!(parse_timeout("abc").is_err());
+        assert!(parse_timeout("-5m").is_err());
+        assert!(parse_timeout("60x").is_err());
+        assert!(parse_timeout("1:2:3:4").is_err());
     }
 }
